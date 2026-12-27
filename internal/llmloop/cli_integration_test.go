@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/alibaba/open-code-review/internal/llm"
+	"github.com/alibaba/open-code-review/internal/session"
 	"github.com/alibaba/open-code-review/internal/tool"
 )
 
@@ -138,26 +139,64 @@ func cliLoopToolDefs() []llm.ToolDef {
 	return defs
 }
 
+type cliArgsCapturingProvider struct {
+	tool     tool.Tool
+	captured bool
+	gotArgs  map[string]any
+}
+
+func (p *cliArgsCapturingProvider) Tool() tool.Tool { return p.tool }
+func (p *cliArgsCapturingProvider) Execute(_ context.Context, args map[string]any) (string, error) {
+	p.captured = true
+	p.gotArgs = args
+	return "ok", nil
+}
+
 func TestCLIClientRunsNativeOCRToolLoop(t *testing.T) {
 	dir := installCLILoopFake(t,
 		cliLoopResult("file_read", "read-1", map[string]any{"path": "main.go"}),
 		cliLoopResult("task_done", "done-2", map[string]any{}),
 	)
 	client := llm.NewLLMClient(llm.ResolvedEndpoint{Protocol: "claude-cli", Model: "sonnet", Timeout: 60 * time.Second}, nil, nil)
-	deps := newTestDeps(client)
-	deps.Model = "sonnet"
-	deps.MainToolDefs = cliLoopToolDefs()
-	provider := &argsCapturingProvider{tool: tool.FileRead}
+	provider := &cliArgsCapturingProvider{tool: tool.FileRead}
 	reg := tool.NewRegistry()
 	reg.Register(provider)
-	deps.Tools = reg
-	runner := NewRunner(deps)
-	completed, stop, err := runner.RunMainTask(context.Background(), []llm.Message{
+	reg.Freeze()
+	var runner *Runner
+	runner = NewRunner(Deps{
+		LLMClient: client,
+		Model:     "sonnet",
+		Session:   session.New(t.TempDir(), "main", "sonnet", session.SessionOptions{}),
+	}, Task{
+		ToolDefs:         cliLoopToolDefs(),
+		MaxRounds:        5,
+		MaxContextTokens: 100000,
+		ExecuteTool: func(ctx context.Context, _ string, call llm.ToolCall, _ *session.TaskRecord, _ string) ToolOutcome {
+			if call.Function.Name == "task_done" {
+				return ToolOutcome{Content: "done", Action: Complete}
+			}
+			runner.RecordToolCall(call.Function.Name)
+			p, ok := reg.Get(call.Function.Name)
+			if !ok {
+				return ToolOutcome{Content: tool.NotAvailableMsg}
+			}
+			var args map[string]any
+			if err := json.Unmarshal([]byte(call.Function.Arguments), &args); err != nil {
+				return ToolOutcome{Content: err.Error(), Action: Fail}
+			}
+			out, err := p.Execute(ctx, args)
+			if err != nil {
+				return ToolOutcome{Content: err.Error(), Action: Fail}
+			}
+			return ToolOutcome{Content: out}
+		},
+	})
+	res, err := runner.Run(context.Background(), []llm.Message{
 		llm.NewTextMessage("system", "Review with OCR tools."),
 		llm.NewTextMessage("user", "Review main.go."),
 	}, "main.go")
-	if err != nil || !completed || stop != StopNone {
-		t.Fatalf("completed=%v stop=%v err=%v", completed, stop, err)
+	if err != nil || !res.Completed || res.StopReason != StopNone {
+		t.Fatalf("completed=%v stop=%v err=%v", res.Completed, res.StopReason, err)
 	}
 	if !provider.captured || provider.gotArgs["path"] != "main.go" {
 		t.Fatalf("OCR tool was not executed with requested args: %#v", provider)

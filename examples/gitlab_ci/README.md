@@ -9,7 +9,7 @@ MR Created/Updated → GitLab Pipeline Triggered → OCR Reviews Diff → Discus
 ```
 
 1. When a Merge Request is opened or updated, the pipeline triggers
-2. It installs OCR via npm in a `node:20` Docker image
+2. It installs OCR via npm in a `node:24.22.1-trixie` Docker image
 3. Runs `ocr review --from origin/<target> --to <commit_sha> --format json --audience agent` to analyze the diff (uses commit SHA to support fork MRs)
 4. Parses the JSON output and posts inline discussions on the MR using GitLab's Discussions API
 
@@ -41,7 +41,7 @@ Go to your project's **Settings → CI/CD → Variables** and add:
 | `OCR_LLM_MODEL` | Yes | No | Model name (e.g., `gpt-4o`) — OCR has no built-in default model and fails when this is unset |
 | `GITLAB_API_TOKEN` | No | Yes | GitLab access token with `api` scope (falls back to `CI_JOB_TOKEN` if not set) |
 | `OCR_VERSION` | No | No | npm version spec for `@alibaba-group/open-code-review` (default: `latest`). Pin it (e.g. `1.8.8` or `~1.8`) for reproducible reviews. |
-| `OCR_LANGUAGE` | No | No | Review output language, written via `ocr config set language` (e.g. `English`, `Chinese`). Defaults to OCR's built-in default. |
+| `OCR_LANGUAGE` | No | No | Review output language (e.g. `English`, `Chinese`). OCR resolves it as the `language` setting; the example also preserves its compatibility shell step. |
 | `OCR_LLM_AUTH_HEADER` | No | No | Custom auth header name, written via `ocr config set llm.auth_header` (e.g. `x-api-key` for some providers). |
 | `OCR_LLM_EXTRA_HEADERS` | No | No | Extra headers `K=V,K=V`, written via `ocr config set llm.extra_headers`. |
 | `OCR_LLM_TIMEOUT` | No | No | LLM request timeout in seconds (read natively by OCR from the env). Unset/empty = OCR's default. |
@@ -128,11 +128,16 @@ The posting script implements the same publication behaviors as the GitHub Actio
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `OCR_STICKY_SUMMARY` | `true` | Update the summary note in place across runs (find-by-marker then `PUT /notes/:id`). Set `false` to post a fresh note each run. |
-| `OCR_INCREMENTAL` | `false` | Skip comments whose line range overlaps a prior bot discussion on the same path (so re-runs only append new findings). Uses an IoU threshold for multi-line spans. |
-| `OCR_INCREMENTAL_OVERLAP_THRESHOLD` | `0.6` | IoU (0–1) above which two multi-line comments are considered the same. Single-line comments match only on the exact same line; a single-line and multi-line comment never match. |
+| `OCR_INCREMENTAL` | `false` | Skip comments whose line range overlaps a prior bot discussion on the same path. |
+| `OCR_INCREMENTAL_OVERLAP_MODE` | `legacy` | In `legacy` mode, single lines match only the same single line, and two multi-line ranges must exceed the overlap threshold. In `inclusive_iou` mode, any two ranges match when their overlap meets or exceeds the threshold. |
+| `OCR_INCREMENTAL_OVERLAP_THRESHOLD` | `0.6` | Intersection over union (IoU) of the line ranges, counting both endpoints. The threshold must be greater than 0 and at most 1. |
 | `OCR_ROUTE_SEVERITY_BELOW` | _(empty)_ | Route findings whose severity is at-or-below this level to the summary note instead of posting them inline (e.g. `low` keeps only critical/high/medium inline). Unknown severities never match (fail-open). |
 | `OCR_ROUTE_CATEGORIES` | _(empty)_ | Comma-separated categories to route to the summary (e.g. `style,documentation`). Routed findings never enter the inline write path, so they cannot be double-posted on retry. |
 | `OCR_FAIL_ON_SEVERITY` | _(empty)_ | Fail the CI job (non-zero exit) when any comment's severity is at-or-above this level (e.g. `critical`). The summary note is still posted before the job fails, so visibility is preserved. |
+
+For example, line 28 and lines 26–28 share one of three lines (IoU = 1/3).
+With `OCR_INCREMENTAL=true` and `OCR_INCREMENTAL_OVERLAP_MODE=inclusive_iou`,
+`OCR_INCREMENTAL_OVERLAP_THRESHOLD=0.1` skips the repeat. The default threshold of `0.6` still posts it.
 
 Additional behaviors ported from the GitHub Action (always on, no variable):
 
@@ -149,6 +154,8 @@ The pipeline exposes the following to downstream jobs:
 
 - **dotenv report** (`.ocr/ocr-stats.env`): `OCR_COMMENTS_TOTAL`, `OCR_COMMENTS_INLINE`, `OCR_COMMENTS_SUMMARY`, `OCR_COMMENTS_ROUTED`, `OCR_COMMENTS_SKIPPED`, `OCR_COMMENTS_FAILED`, and `OCR_SUMMARY_URL`. Consume them in later stages via the `dotenv` artifact.
 - **Artifacts** (`when: always`, 1 week retention): `.ocr/ocr-result.json` (raw review JSON) and `.ocr/ocr-stderr.log` (OCR stderr), so you can inspect a failed review even when the job fails. Paths are project-relative (under `.ocr/`) because GitLab Runner refuses to upload artifacts outside the build directory.
+
+The posting script exits non-zero when the OCR JSON cannot be parsed, an inline discussion cannot be posted, or the summary note cannot be created or updated. Failed inline findings are still rendered into the summary before the error is returned. Findings that intentionally have no line information or are routed to the summary by policy do not trigger this failure.
 
 ### Limit concurrency
 
@@ -239,13 +246,19 @@ script:
         f.write(result.stderr)
 
     print("OCR review completed.")
-    WRAPPER_SCRIPT
 
-  # Post review comments to MR
-  - python3 post_review.py .ocr/ocr-result.json
+    # Post only after a review: a skipped run writes no result, and
+    # post_review.py fails when the result is missing.
+    post_rc = subprocess.run([sys.executable, "post_review.py", ".ocr/ocr-result.json"]).returncode
+    sys.exit(result.returncode or post_rc)
+    WRAPPER_SCRIPT
 ```
 
 The key logic: the Python wrapper checks for existing OCR comments before running `ocr review`. If found, it exits early with `sys.exit(0)` before consuming any LLM tokens. To re-trigger a review, users can manually delete the previous OCR comments.
+
+The wrapper also runs `post_review.py` itself, only after a review, and exits with the review's non-zero status or the poster's status when the review passed. A failed post or an OCR failure after a partial review still fails the job. Do not add a separate posting step after the wrapper: `post_review.py` exits non-zero when the review result is missing, so that step would fail every push to an already-reviewed MR.
+
+When the review is skipped, no dotenv report is generated; downstream jobs must not assume the `OCR_COMMENTS_*` variables or `OCR_SUMMARY_URL` are set.
 
 ### Self-hosted GitLab
 

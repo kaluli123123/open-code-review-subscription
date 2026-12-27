@@ -22,9 +22,11 @@ open-code-review (`ocr`) is an AI-powered code review CLI tool written in Go (mo
 ## Git Commit Notes
 
 - Before committing, conduct a code review by running:
+
   ```
   ocr review --audience agent --background "briefly summarize the background requirements"
   ```
+
 - Commit messages must be written in English.
 - Verify line endings. Line endings must be LF, not CRLF. Run `git add --renormalize .` to correct line endings and commit them. New binary files must have their extensions added to .gitattributes. 
 
@@ -65,3 +67,8 @@ do not edit them by hand:
   - docs/i18n/README.ja-JP.md
   - docs/i18n/README.ko-KR.md
   - docs/i18n/README.ru-RU.md
+  - docs/i18n/README.tr-TR.md
+  - docs/i18n/README.fr-FR.md
+  - docs/i18n/README.vi-VN.md
+  - docs/i18n/README.id-ID.md
+  - docs/i18n/README.pt-BR.md

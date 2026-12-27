@@ -82,13 +82,39 @@ func TestParseReviewFlags_NegativeMaxTools(t *testing.T) {
 	}
 }
 
-func TestParseReviewFlags_MaxToolsBelowMin(t *testing.T) {
-	opts, err := parseReviewFlags([]string{"--max-tools", "30"})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if opts.maxTools != 50 {
-		t.Errorf("maxTools = %d, want 50 (clamped to min)", opts.maxTools)
+func TestMaxToolsFlagBounds(test *testing.T) {
+	for _, tc := range []struct {
+		input string
+		want  int
+		warn  bool
+	}{
+		{"0", 0, false},
+		{"1", 50, true},
+		{"49", 50, true},
+		{"50", 50, false},
+		{"51", 51, false},
+	} {
+		test.Run(tc.input, func(test *testing.T) {
+			args := []string{"--max-tools", tc.input}
+			var review reviewOptions
+			var scan scanOptions
+			var reviewErr, scanErr error
+			reviewWarning := captureStderr(test, func() { review, reviewErr = parseReviewFlags(args) })
+			scanWarning := captureStderr(test, func() { scan, scanErr = parseScanFlags(args) })
+			if reviewErr != nil || scanErr != nil {
+				test.Fatalf("unexpected errors: review=%v scan=%v", reviewErr, scanErr)
+			}
+			if review.maxTools != tc.want || scan.maxTools != tc.want {
+				test.Errorf("maxTools: review=%d scan=%d, want %d", review.maxTools, scan.maxTools, tc.want)
+			}
+			wantWarning := ""
+			if tc.warn {
+				wantWarning = "[ocr] --max-tools " + tc.input + " is below minimum 50, using 50\n"
+			}
+			if reviewWarning != wantWarning || scanWarning != wantWarning {
+				test.Errorf("stderr: review=%q scan=%q, want %q", reviewWarning, scanWarning, wantWarning)
+			}
+		})
 	}
 }
 
@@ -150,10 +176,70 @@ func TestParseReviewFlags_ConflictingModes(t *testing.T) {
 	}
 }
 
-func TestParseReviewFlags_FromWithoutTo(t *testing.T) {
-	_, err := parseReviewFlags([]string{"--from", "main"})
-	if err == nil {
-		t.Fatal("expected error for --from without --to")
+func TestParseReviewFlags_FromDefaultsToHead(t *testing.T) {
+	opts, err := parseReviewFlags([]string{"--from", "main"})
+	if err != nil {
+		t.Fatalf("--from without --to must be accepted: %v", err)
+	}
+	if opts.from != "main" || opts.to != "HEAD" {
+		t.Fatalf("from = %q, to = %q, want from=main to=HEAD", opts.from, opts.to)
+	}
+}
+
+func TestParseReviewFlags_PlainReviewKeepsWorkspaceMode(t *testing.T) {
+	opts, err := parseReviewFlags([]string{})
+	if err != nil {
+		t.Fatalf("plain review must parse: %v", err)
+	}
+	if opts.from != "" || opts.to != "" {
+		t.Fatalf("plain review must not default refs: from=%q to=%q", opts.from, opts.to)
+	}
+}
+
+func TestParseReviewFlags_FromWithCommitStillConflicts(t *testing.T) {
+	_, err := parseReviewFlags([]string{"--from", "main", "--commit", "abc123"})
+	if err == nil || !strings.Contains(err.Error(), "only one review mode allowed") {
+		t.Fatalf("--from with --commit must stay a mode conflict, got %v", err)
+	}
+}
+
+func TestDelegateDiffModes(t *testing.T) {
+	tests := []struct {
+		name    string
+		args    []string
+		wantTo  string
+		wantErr string
+	}{
+		{name: "workspace"},
+		{name: "default target", args: []string{"--from", "main"}, wantTo: "HEAD"},
+		{name: "explicit target", args: []string{"--from", "main", "--to", "feature"}, wantTo: "feature"},
+		{name: "commit", args: []string{"--commit", "abc123"}},
+		{name: "missing base", args: []string{"--to", "HEAD"}, wantErr: "--from is required when --to is specified"},
+		{name: "conflicting shorthand", args: []string{"--from", "main", "--commit", "abc123"}, wantErr: "only one review mode allowed"},
+		{name: "conflicting range", args: []string{"--from", "main", "--to", "HEAD", "--commit", "abc123"}, wantErr: "only one review mode allowed"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var opts delegateOptions
+			cmd := &cobra.Command{Use: "delegate"}
+			registerDelegateFlags(cmd, &opts)
+			if err := cmd.ParseFlags(test.args); err != nil {
+				t.Fatal(err)
+			}
+			err := validateDelegateOptions(&opts)
+			if test.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), test.wantErr) {
+					t.Fatalf("error = %v, want %q", err, test.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if opts.to != test.wantTo {
+				t.Fatalf("to = %q, want %q", opts.to, test.wantTo)
+			}
+		})
 	}
 }
 
@@ -379,6 +465,12 @@ func TestScanMaxToolsFlagUsageUsesSubtask(t *testing.T) {
 	scanFlag := scanCmd.Flags().Lookup("max-tools")
 	if scanFlag == nil {
 		t.Fatal("scan --max-tools flag missing")
+	}
+	if reviewFlag.Usage != scanFlag.Usage {
+		t.Errorf("--max-tools usage differs: review %q scan %q", reviewFlag.Usage, scanFlag.Usage)
+	}
+	if !strings.Contains(reviewFlag.Usage, "0 = template default") || !strings.Contains(reviewFlag.Usage, "min 50") {
+		t.Errorf("--max-tools usage %q: want template default and minimum", reviewFlag.Usage)
 	}
 
 	for _, tc := range []struct {

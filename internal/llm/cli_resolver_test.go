@@ -4,6 +4,7 @@
 package llm
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -55,13 +56,13 @@ func TestCLIRejectsAPIConfigBeforeKeyCommand(t *testing.T) {
 		{ExtraBody: map[string]any{"x": true}}, {ExtraHeaders: map[string]string{"x": "y"}}, {RetryCodes: []int{401}}, {AWSProfile: "profile"}, {AWSRegion: "region"}, {Protocol: ProtocolOpenAIChatCompletions},
 	}
 	for _, entry := range entries {
-		_, _, err := tryProviderConfig(configFile{Provider: ProtocolClaudeCLI, Providers: map[string]providerEntryConfig{ProtocolClaudeCLI: entry}}, "")
+		_, _, err := tryProviderConfig(configFile{Provider: ProtocolClaudeCLI, Providers: map[string]providerEntryConfig{ProtocolClaudeCLI: entry}}, "", context.Background())
 		if err == nil {
 			t.Fatalf("accepted incompatible config: %+v", entry)
 		}
 	}
 	t.Setenv(envOCRLLMProtocol, ProtocolOpenAIChatCompletions)
-	if _, _, err := tryProviderConfig(configFile{Provider: ProtocolClaudeCLI}, ""); err == nil {
+	if _, _, err := tryProviderConfig(configFile{Provider: ProtocolClaudeCLI}, "", context.Background()); err == nil {
 		t.Fatal("accepted conflicting protocol")
 	}
 }

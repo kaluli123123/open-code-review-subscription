@@ -46,14 +46,23 @@ printf '%s' '{"type":"result","subtype":"success","is_error":false,"structured_o
 		t.Setenv(key, "")
 	}
 	t.Setenv("OCR_LLM_TIMEOUT", "60")
-	rt, err := loadLLMRuntime(loadTestTemplate(t), "", llm.ResolveOptions{Provider: "claude-cli", Model: "sonnet"})
+	tpl := loadTestTemplate(t)
+	mainToolDefs, err := loadToolDefs(tpl.MainTask.Tools)
+	if err != nil {
+		t.Fatal(err)
+	}
+	planToolDefs, err := loadToolDefs(tpl.PlanTask.ToolReferences)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt, err := loadLLMRuntime(tpl, llm.ResolveOptions{Provider: "claude-cli", Model: "sonnet"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if rt.RuntimeConfig.Protocol != "claude-cli" || rt.Client == nil {
 		t.Fatalf("unexpected runtime: %#v", rt)
 	}
-	for phase, defs := range map[string][]llm.ToolDef{"plan": rt.PlanToolDefs, "main": rt.MainToolDefs} {
+	for phase, defs := range map[string][]llm.ToolDef{"plan": planToolDefs, "main": mainToolDefs} {
 		t.Run(phase, func(t *testing.T) {
 			if len(defs) == 0 {
 				t.Fatal("expected actual embedded tool definitions")

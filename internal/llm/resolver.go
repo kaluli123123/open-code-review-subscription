@@ -4,8 +4,10 @@
 package llm
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math"
 	neturl "net/url"
 	"os"
@@ -31,8 +33,13 @@ type ResolvedEndpoint struct {
 	// Only config file (llm/provider sections) and OCR_LLM_TIMEOUT env var can set this.
 	// tryCCEnv and tryShellRC always leave it at 0 since those sources have no timeout
 	// knob; users can still override via OCR_LLM_TIMEOUT.
-	Timeout    time.Duration
-	RetryCodes []int // additional HTTP status codes that trigger exponential-backoff retry
+	Timeout               time.Duration
+	RetryCodes            []int // additional HTTP status codes that trigger exponential-backoff retry
+	MaxRetries            *int  // nil selects the default; zero disables SDK retries
+	RequiresStreaming     bool
+	RejectsSamplingParams bool
+	ChatGPTPlan           bool
+	ChatGPTAccount        string
 
 	// AmbientAuth marks an endpoint that carries no token and needs no base
 	// URL, because the transport supplies both — AWS SigV4 signing derives the
@@ -78,6 +85,7 @@ const (
 type ResolveOptions struct {
 	Provider string
 	Model    string
+	Context  context.Context
 }
 
 // ResolveEndpoint resolves an endpoint without per-run overrides.
@@ -185,7 +193,9 @@ func finalizeResolvedEndpoint(source string, ep ResolvedEndpoint, env envOverrid
 	if ep.Source == "" {
 		ep.Source = source
 	}
-	ep.Model = stripModelSuffix(ep.Model)
+	if !ep.ChatGPTPlan {
+		ep.Model = stripModelSuffix(ep.Model)
+	}
 	if env.hasTimeout {
 		ep.Timeout = env.timeout
 	}
@@ -193,9 +203,7 @@ func finalizeResolvedEndpoint(source string, ep ResolvedEndpoint, env envOverrid
 		if ep.ExtraHeaders == nil {
 			ep.ExtraHeaders = env.headers
 		} else {
-			for key, value := range env.headers {
-				ep.ExtraHeaders[key] = value
-			}
+			maps.Copy(ep.ExtraHeaders, env.headers)
 		}
 	}
 	return ep
@@ -240,6 +248,19 @@ func ValidateTimeoutSec(sec int) (time.Duration, error) {
 
 func validateTimeoutSec(sec int) (time.Duration, error) {
 	return ValidateTimeoutSec(sec)
+}
+
+const (
+	DefaultMaxRetries = 5
+	MaxAllowedRetries = 10
+)
+
+// ValidateMaxRetries bounds the retries of each SDK call, not the initial attempt.
+func ValidateMaxRetries(value *int) error {
+	if value != nil && (*value < 0 || *value > MaxAllowedRetries) {
+		return fmt.Errorf("max_retries must be between 0 and %d, got %d", MaxAllowedRetries, *value)
+	}
+	return nil
 }
 
 // errBedrockNotConfigurable explains why the two url+token strategies reject the
@@ -342,6 +363,7 @@ type llmFileConfig struct {
 	ExtraBody    map[string]any    `json:"extra_body,omitempty"`
 	ExtraHeaders map[string]string `json:"extra_headers,omitempty"`
 	RetryCodes   []int             `json:"retry_codes,omitempty"`
+	MaxRetries   *int              `json:"max_retries,omitempty"`
 }
 
 // providerEntryConfig represents a single provider entry in config.json.
@@ -357,6 +379,7 @@ type providerEntryConfig struct {
 	ExtraBody    map[string]any    `json:"extra_body,omitempty"`
 	ExtraHeaders map[string]string `json:"extra_headers,omitempty"`
 	RetryCodes   []int             `json:"retry_codes,omitempty"`
+	MaxRetries   *int              `json:"max_retries,omitempty"`
 
 	// AWSProfile and AWSRegion apply to ambient-auth providers that sign with
 	// SigV4 (currently bedrock). Both are optional: without them the standard
@@ -380,7 +403,7 @@ func tryOCRConfig(path string, opts ResolveOptions) (ResolvedEndpoint, bool, err
 	if err != nil {
 		if os.IsNotExist(err) {
 			if preset, ok := LookupProvider(opts.Provider); ok && IsCLIProtocol(preset.Protocol) {
-				return tryProviderConfig(configFile{Provider: preset.Name}, opts.Model)
+				return tryProviderConfig(configFile{Provider: preset.Name}, opts.Model, opts.Context)
 			}
 			return ResolvedEndpoint{}, false, nil
 		}
@@ -399,14 +422,14 @@ func tryOCRConfig(path string, opts ResolveOptions) (ResolvedEndpoint, bool, err
 		cfg.Provider = opts.Provider
 	}
 	if cfg.Provider != "" {
-		return tryProviderConfig(cfg, opts.Model)
+		return tryProviderConfig(cfg, opts.Model, opts.Context)
 	}
 
 	return tryLegacyLlmConfig(cfg, opts.Model)
 }
 
 // tryProviderConfig resolves an endpoint from the provider-based configuration.
-func tryProviderConfig(cfg configFile, modelOverride string) (ResolvedEndpoint, bool, error) {
+func tryProviderConfig(cfg configFile, modelOverride string, callerContext context.Context) (ResolvedEndpoint, bool, error) {
 	preset, isPreset := LookupProvider(cfg.Provider)
 
 	var entry providerEntryConfig
@@ -422,6 +445,12 @@ func tryProviderConfig(cfg configFile, modelOverride string) (ResolvedEndpoint, 
 			section = "custom_providers"
 		}
 		return ResolvedEndpoint{}, false, fmt.Errorf("provider %q is set but not configured in %s section", cfg.Provider, section)
+	}
+	if err := ValidateMaxRetries(entry.MaxRetries); err != nil {
+		return ResolvedEndpoint{}, false, fmt.Errorf("provider %q: %w", cfg.Provider, err)
+	}
+	if isPreset && preset.Name == "chatgpt" {
+		return resolveChatGPT(cfg, entry, modelOverride, callerContext)
 	}
 
 	if isPreset && IsCLIProtocol(preset.Protocol) && entry.Protocol != "" && NormalizeProtocol(entry.Protocol) != preset.Protocol {
@@ -543,7 +572,6 @@ func tryProviderConfig(cfg configFile, modelOverride string) (ResolvedEndpoint, 
 		model = entry.Model
 	}
 
-	// Build available model list for validation.
 	var availableModels []string
 	if isPreset {
 		availableModels = append(availableModels, preset.Models...)
@@ -637,6 +665,7 @@ func tryProviderConfig(cfg configFile, modelOverride string) (ResolvedEndpoint, 
 		ExtraHeaders: extraHeaders,
 		Timeout:      timeout,
 		RetryCodes:   retryCodes,
+		MaxRetries:   entry.MaxRetries,
 		AmbientAuth:  ambientAuth,
 		AWSProfile:   entry.AWSProfile,
 		AWSRegion:    entry.AWSRegion,
@@ -722,6 +751,9 @@ func tryLegacyLlmConfig(cfg configFile, modelOverride string) (ResolvedEndpoint,
 	if err != nil {
 		return ResolvedEndpoint{}, false, fmt.Errorf("OCR config file: %w", err)
 	}
+	if err := ValidateMaxRetries(cfg.Llm.MaxRetries); err != nil {
+		return ResolvedEndpoint{}, false, fmt.Errorf("OCR config file: %w", err)
+	}
 
 	// Runs last, after every cheap validation above: token is empty here only for
 	// an otherwise-complete block whose auth_token_cmd is set (guaranteed by the
@@ -746,6 +778,7 @@ func tryLegacyLlmConfig(cfg configFile, modelOverride string) (ResolvedEndpoint,
 		ExtraHeaders: cfg.Llm.ExtraHeaders,
 		Timeout:      timeout,
 		RetryCodes:   retryCodes,
+		MaxRetries:   cfg.Llm.MaxRetries,
 	}, true, nil
 }
 
@@ -820,7 +853,7 @@ func parseShellRC(path, modelOverride string) (ResolvedEndpoint, bool, error) {
 	}
 
 	var baseURL, token, model string
-	for _, line := range strings.Split(string(data), "\n") {
+	for line := range strings.SplitSeq(string(data), "\n") {
 		line = strings.TrimSpace(line)
 		matches := exportRe.FindStringSubmatch(line)
 		if matches == nil {

@@ -18,6 +18,7 @@ import (
 	"time"
 
 	anthropic "github.com/anthropics/anthropic-sdk-go"
+	"github.com/anthropics/anthropic-sdk-go/option"
 	"github.com/openai/openai-go/v3/responses"
 )
 
@@ -315,9 +316,7 @@ func TestBuildAnthropicParams_DynamicCacheBreakpoint(t *testing.T) {
 }
 
 func TestBuildAnthropicParams_NullToolCallArguments(t *testing.T) {
-	// "arguments": null (as emitted by some OpenAI-compatible gateways)
-	// unmarshals a pre-initialized map back to nil; the Anthropic API
-	// requires tool_use input to be an object, not null (#382).
+	// Unmarshaling null resets even a preallocated map to nil.
 	client := NewAnthropicClient(ClientConfig{URL: "https://api.anthropic.com"})
 
 	tests := []struct {
@@ -983,21 +982,16 @@ func TestOpenAIClient_StreamOptionsConfigOverrides(t *testing.T) {
 	}
 }
 
-// TestOpenAIClient_NonStreamingRequestDropsStreamField verifies that the
-// "stream" key in extra_body is NOT forwarded to the non-streaming Chat
-// Completions request. Forwarding it makes the API answer with
-// text/event-stream (SSE) while Chat.Completions.New expects a JSON body,
-// breaking every call (see issue #647). Only extra_body.stream=true as a
-// boolean triggers the streaming path; other types (string "true", bool
-// false) must be dropped from the wire body entirely so the server returns
-// JSON. Other extra_body keys are still forwarded.
+// Chat.Completions.New expects JSON, not SSE. Gateways that stream by
+// default need an explicit false; non-boolean stream values are unsafe.
 func TestOpenAIClient_NonStreamingRequestDropsStreamField(t *testing.T) {
 	tests := []struct {
-		name  string
-		value any
+		name       string
+		value      any
+		wantStream bool
 	}{
 		{name: "missing"},
-		{name: "boolean false", value: false},
+		{name: "boolean false", value: false, wantStream: true},
 		{name: "string true", value: "true"},
 	}
 
@@ -1011,8 +1005,13 @@ func TestOpenAIClient_NonStreamingRequestDropsStreamField(t *testing.T) {
 					return
 				}
 
-				if _, exists := body["stream"]; exists {
-					t.Errorf("stream field should NOT be present in non-streaming request body, got %v", body["stream"])
+				stream, present := body["stream"]
+				if tt.wantStream {
+					if !present || stream != false {
+						t.Errorf("stream = %v (present %v), want false", stream, present)
+					}
+				} else if present {
+					t.Errorf("stream field should NOT be present in non-streaming request body, got %v", stream)
 				}
 
 				w.Header().Set("Content-Type", "application/json")
@@ -1413,12 +1412,77 @@ func TestAnthropicClient_NoExtraHeadersWhenEmpty(t *testing.T) {
 	}
 }
 
-// TestAnthropicClient_ExtraBodyStreamDropped verifies that an
-// extra_body.stream=true is NOT forwarded to the Messages API. Forwarding it
-// makes the API answer with text/event-stream (SSE) while Messages.New expects
-// a JSON body, breaking every call (see issue #647). Other extra_body keys
-// must still be forwarded.
+// True and non-boolean stream values must not request SSE while Messages.New
+// expects JSON. Other extra_body keys must still be forwarded.
 func TestAnthropicClient_ExtraBodyStreamDropped(t *testing.T) {
+	testCases := []struct {
+		name  string
+		value any
+	}{
+		{name: "boolean true", value: true},
+		{name: "string true", value: "true"},
+		{name: "string false", value: "false"},
+		{name: "null", value: nil},
+		{name: "number", value: 1},
+		{name: "object", value: map[string]any{}},
+		{name: "array", value: []any{}},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(test *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+				var body map[string]any
+				if err := json.NewDecoder(request.Body).Decode(&body); err != nil {
+					test.Errorf("decode request body: %v", err)
+					http.Error(writer, "invalid request body", http.StatusBadRequest)
+					return
+				}
+				if value, present := body["stream"]; present {
+					test.Errorf("request body should NOT contain a stream field, got %v", value)
+				}
+				if body["keep_me"] != "yes" {
+					test.Errorf("other extra_body keys must still be forwarded; keep_me = %v", body["keep_me"])
+				}
+
+				writer.Header().Set("Content-Type", "application/json")
+				_, _ = writer.Write([]byte(`{
+					"id":"msg_stream_test",
+					"type":"message",
+					"role":"assistant",
+					"model":"claude-test",
+					"content":[{"type":"text","text":"ok"}],
+					"stop_reason":"end_turn",
+					"usage":{"input_tokens":1,"output_tokens":1}
+				}`))
+			}))
+			defer server.Close()
+
+			client := NewAnthropicClient(ClientConfig{
+				URL:    server.URL + "/v1/messages",
+				APIKey: "test-key",
+				Model:  "claude-test",
+				ExtraBody: map[string]any{
+					"stream":               testCase.value,
+					"keep_me":              "yes",
+					"temperature_override": 0.1,
+				},
+			})
+
+			resp, err := client.CompletionsWithCtx(context.Background(), ChatRequest{
+				Messages:  []Message{{Role: "user", Content: "hi"}},
+				MaxTokens: 64,
+			})
+			if err != nil {
+				test.Fatalf("CompletionsWithCtx: %v", err)
+			}
+			if resp.Content() != "ok" {
+				test.Errorf("Content() = %q, want %q", resp.Content(), "ok")
+			}
+		})
+	}
+}
+
+func TestAnthropicClient_ExtraBodyStreamFalseForwarded(t *testing.T) {
 	var gotBody map[string]any
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1426,7 +1490,7 @@ func TestAnthropicClient_ExtraBodyStreamDropped(t *testing.T) {
 		_ = json.Unmarshal(raw, &gotBody)
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{
-			"id":"msg_stream_test",
+			"id":"msg_stream_false_test",
 			"type":"message",
 			"role":"assistant",
 			"model":"claude-test",
@@ -1442,28 +1506,19 @@ func TestAnthropicClient_ExtraBodyStreamDropped(t *testing.T) {
 		APIKey: "test-key",
 		Model:  "claude-test",
 		ExtraBody: map[string]any{
-			"stream":               true,
-			"keep_me":              "yes",
-			"temperature_override": 0.1,
+			"stream": false,
 		},
 	})
 
-	resp, err := client.CompletionsWithCtx(context.Background(), ChatRequest{
+	if _, err := client.CompletionsWithCtx(context.Background(), ChatRequest{
 		Messages:  []Message{{Role: "user", Content: "hi"}},
 		MaxTokens: 64,
-	})
-	if err != nil {
+	}); err != nil {
 		t.Fatalf("CompletionsWithCtx: %v", err)
 	}
 
-	if _, present := gotBody["stream"]; present {
-		t.Errorf("request body should NOT contain a stream field, got %v", gotBody["stream"])
-	}
-	if gotBody["keep_me"] != "yes" {
-		t.Errorf("other extra_body keys must still be forwarded; keep_me = %v", gotBody["keep_me"])
-	}
-	if resp.Content() != "ok" {
-		t.Errorf("Content() = %q, want %q", resp.Content(), "ok")
+	if got, present := gotBody["stream"]; !present || got != false {
+		t.Errorf("stream = %v (present %v), want false", got, present)
 	}
 }
 
@@ -2131,6 +2186,81 @@ func TestOpenAIClient_RetryCodesTriggersRetry(t *testing.T) {
 	}
 	if got := resp.Content(); got != "success" {
 		t.Errorf("Content() = %q, want %q", got, "success")
+	}
+}
+
+// Use the on-disk keys rather than marshaling the current config structs so
+// older configurations really omit the new setting, even if its JSON tag changes.
+func retryClientConfig(protocol, url string, codes []int, limit *int) map[string]any {
+	entry := map[string]any{"model": "test-model"}
+	if codes != nil {
+		entry["retry_codes"] = codes
+	}
+	if limit != nil {
+		entry["max_retries"] = *limit
+	}
+	// Bedrock uses the AWS credential chain and cannot use the legacy llm block.
+	if protocol == ProtocolAnthropicBedrock {
+		entry["aws_region"] = "us-east-1"
+		return map[string]any{"provider": "bedrock", "providers": map[string]any{"bedrock": entry}}
+	}
+	entry["url"] = url + "/v1"
+	entry["protocol"] = protocol
+	entry["auth_token"] = "test-key"
+	return map[string]any{"llm": entry}
+}
+
+func TestClientsHonorConfiguredMaxRetries(t *testing.T) {
+	clearAllEnv(t)
+	t.Setenv(envOCRLLMTimeout, "")
+	t.Setenv(envOCRLLMExtraHeaders, "")
+	setupBedrockTestEnv(t)
+	for _, protocol := range []string{ProtocolOpenAIChatCompletions, ProtocolOpenAIResponses, ProtocolAnthropic, ProtocolAnthropicBedrock} {
+		for _, tc := range []struct {
+			name         string
+			status       int
+			retryCodes   []int
+			limit        *int
+			wantAttempts int32
+		}{
+			{"no retry settings", 500, nil, nil, 6},
+			{"retry_codes only", 403, []int{403}, nil, 6},
+			{"unlisted 403", 403, nil, nil, 1},
+			{"zero", 500, nil, new(0), 1},
+			{"one", 500, nil, new(1), 2},
+			{"upper bound", 500, nil, new(10), 11},
+			{"permanent", 403, nil, new(1), 1},
+			{"extra code disabled", 403, []int{403}, new(0), 1},
+			{"extra code enabled", 403, []int{403}, new(1), 2},
+		} {
+			t.Run(protocol+"/"+tc.name, func(t *testing.T) {
+				var attempts atomic.Int32
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					attempts.Add(1)
+					w.Header().Set("Retry-After-Ms", "0")
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(tc.status)
+					fmt.Fprint(w, `{"type":"error","error":{"type":"api_error","message":"busy"}}`)
+				}))
+				defer server.Close()
+				path := writeConfig(t, retryClientConfig(protocol, server.URL, tc.retryCodes, tc.limit))
+				ep, err := ResolveEndpoint(path)
+				if err != nil {
+					t.Fatalf("ResolveEndpoint: %v", err)
+				}
+				if ep.Protocol != protocol {
+					t.Fatalf("resolved protocol = %q, want %q", ep.Protocol, protocol)
+				}
+				client := NewLLMClient(ep, nil, nil)
+				if protocol == ProtocolAnthropicBedrock {
+					bedrock := client.(*AnthropicClient)
+					bedrock.sdk.Messages.Options = append(bedrock.sdk.Messages.Options, option.WithBaseURL(server.URL))
+				}
+				if _, err := ping(t.Context(), client); err == nil || attempts.Load() != tc.wantAttempts {
+					t.Fatalf("got %d attempts, err = %v; want %d attempts and a provider error", attempts.Load(), err, tc.wantAttempts)
+				}
+			})
+		}
 	}
 }
 

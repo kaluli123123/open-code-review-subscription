@@ -10,6 +10,7 @@ name: Frontend Extension Shared Webview
 on:
   pull_request:
     branches: [main]
+    types: [opened, synchronize, reopened, closed]
     paths:
       - 'extensions/frontend/**'
       - '.github/workflows/frontend-ext.yml'
@@ -23,10 +24,11 @@ concurrency:
 
 jobs:
   check:
+    if: github.event.action != 'closed'
     runs-on: self-hosted
     timeout-minutes: 10
     container:
-      image: node:24.4.1
+      image: node:24.22.1
     defaults:
       run:
         working-directory: extensions/frontend

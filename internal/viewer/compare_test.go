@@ -178,6 +178,9 @@ func compareFixture(t *testing.T) string {
 	// A legacy session recorded no run manifest at all, which is what makes
 	// session.ReviewedPaths return nil.
 	writeCompareSession(t, repoDir, "legacy", "commit", "")
+	writeJSONL(t, filepath.Join(repoDir, "unfinished.jsonl"),
+		`{"type":"session_start","timestamp":"2025-03-01T09:00:00Z","cwd":"/home/user/project","model":"gpt-4","reviewMode":"commit"}`,
+		`{"type":"llm_request","filePath":"a.go","request_no":1}`)
 	writeCompareSession(t, repoDir, "s4", "workspace", fullCoverage("a.go", "b.go"), kept, added)
 	writeCompareSession(t, repoDir, "rename-before", "commit", fullCoverage("old/name.go"),
 		compareFinding("old/name.go", "still broken", "x := 1", "x := 2"))
@@ -187,6 +190,12 @@ func compareFixture(t *testing.T) string {
 	// b.go, so a.go carries no verdict.
 	writeCompareSession(t, repoDir, "partial", "commit",
 		splitCoverage([]string{"a.go", "b.go"}, []string{"b.go"}))
+	writeJSONL(t, filepath.Join(repoDir, "same-repo-alias.jsonl"),
+		`{"type":"session_start","timestamp":"2025-03-01T09:00:00Z","cwd":"/home/user/project/","model":"gpt-4","reviewMode":"commit"}`,
+		`{"type":"review_item_done","filePath":"a.go","comments":[`+kept+`]}`,
+		`{"type":"session_end","duration_seconds":1,"run_manifest":{"schema_version":"ocr.run-manifest/v1",`+
+			`"run_id":"r","operation":"review","terminal_state":"complete","repository":{},"input":{},`+
+			`"execution":{},"coverage":`+fullCoverage("a.go")+`,"elapsed_ms":1}}`)
 	// A session recorded in a different working directory. Written from literal
 	// lines because writeCompareSession hardcodes one cwd for all six of its
 	// call sites.
@@ -227,9 +236,7 @@ func TestHandleCompare(t *testing.T) {
 			},
 		},
 		{
-			// The CLI renders a suggested patch as a diff (renderComment ->
-			// buildDiffLines); dropping it here would leave the page showing
-			// prose only, which is not the parity #1104 asked for.
+			// Keep suggested diffs visible alongside prose, as in the CLI.
 			name:  "a suggested patch renders, not just the prose",
 			query: "before=s1&after=s2", status: http.StatusOK,
 			contains: []string{
@@ -250,6 +257,10 @@ func TestHandleCompare(t *testing.T) {
 			name:  "legacy after run reports unmatched findings as resolved",
 			query: "before=s1&after=legacy", status: http.StatusOK,
 			contains: []string{"Resolved (2)", "Not reviewed (0)"},
+		},
+		{
+			name: "unfinished after run has no verdict yet", query: "before=s1&after=unfinished", status: http.StatusOK,
+			contains: []string{"Resolved (0)", "Not reviewed (2)"},
 		},
 		{
 			name: "self compare is all persisting", query: "before=s1&after=s1", status: http.StatusOK,
@@ -289,6 +300,12 @@ func TestHandleCompare(t *testing.T) {
 			name:  "interrupted after run does not resolve the files it never reached",
 			query: "before=s1&after=partial", status: http.StatusOK,
 			contains: []string{"New (0)", "Persisting (0)", "Resolved (0)", "Not reviewed (2)"},
+		},
+		{
+			name: "equivalent repository path spelling is accepted", query: "before=s1&after=same-repo-alias",
+			status:   http.StatusOK,
+			contains: []string{"New (0)", "Persisting (1)", "Resolved (1)", "Not reviewed (0)", "still broken"},
+			absent:   []string{"sessions belong to different repositories"},
 		},
 		{
 			// Reachable because encodeRepoPath collapses "/" to "-", so

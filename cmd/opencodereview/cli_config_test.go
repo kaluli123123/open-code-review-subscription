@@ -36,7 +36,7 @@ func TestCLIConfigSetAndResolve(t *testing.T) {
 func TestCLIPresetSkipsKeyPrompt(t *testing.T) {
 	for _, name := range []string{llm.ProtocolClaudeCLI, llm.ProtocolCodexCLI} {
 		p, _ := llm.LookupProvider(name)
-		if err := checkAPIKeyRequirement(name, "", "", p, true); err != nil {
+		if err := checkAPIKeyRequirement(name, "", "", p, true, ProviderEntry{}); err != nil {
 			t.Fatal(err)
 		}
 		m := newProviderTUI(&Config{}, "")

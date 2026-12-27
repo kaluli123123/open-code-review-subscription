@@ -16,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"strings"
@@ -55,15 +56,9 @@ var bedrockConfigLoadTimeout = 60 * time.Second
 // 10-minute default.
 const responseHeaderTimeoutMargin = 30 * time.Second
 
-// httpClientWithHeaderTimeout returns an HTTP client whose ResponseHeaderTimeout is
-// the request timeout plus responseHeaderTimeoutMargin, overriding the openai-go and
-// anthropic-sdk-go hardcoded 10-minute default (which each applies unless a client is
-// supplied via WithHTTPClient) so a configured timeout_sec is honored on a slow
-// endpoint (#1161). Shared by the OpenAI, OpenAI Responses and Anthropic constructors.
-// A timeout of zero or less leaves ResponseHeaderTimeout unset (no cap), matching the
-// SDKs' "no timeout" semantics; the callers clamp to a positive value first, so this
-// only guards a direct call. Package var, not func, so a test can assert each
-// constructor installs it, same as bedrockConfigLoadTimeout.
+// Both SDKs cap the wait for headers at ten minutes unless given a custom
+// client. Let the configured request timeout expire first, and leave headers
+// uncapped when the request has no timeout.
 var httpClientWithHeaderTimeout = func(timeout time.Duration) *http.Client {
 	t, ok := http.DefaultTransport.(*http.Transport)
 	if !ok {
@@ -284,10 +279,8 @@ type ToolCall struct {
 	ID       string       `json:"id"`
 	Type     string       `json:"type"`
 	Function FunctionCall `json:"function"`
-	// ExtraContent is opaque provider metadata this tool call must carry back
-	// unchanged on the next turn — Gemini 3 sends a thought signature here
-	// (#1357). Replayed verbatim, never parsed. json:"-" for the reason Native
-	// gives; internal/session persists it deliberately.
+	// ExtraContent holds opaque metadata such as Gemini 3 thought signatures.
+	// Replay it verbatim; only internal/session should persist it.
 	ExtraContent json.RawMessage `json:"-"`
 }
 
@@ -324,10 +317,22 @@ type ResponseMessage struct {
 
 // ChatResponse is the parsed result of a completion request.
 type ChatResponse struct {
-	ID      string     `json:"-"`
-	Model   string     `json:"-"`
-	Choices []Choice   `json:"-"`
-	Usage   *UsageInfo `json:"-"` // Token usage extracted from API response
+	ID            string          `json:"-"`
+	Model         string          `json:"-"`
+	Choices       []Choice        `json:"-"`
+	Usage         *UsageInfo      `json:"-"` // Token usage extracted from API response
+	RawUsage      json.RawMessage `json:"-"`
+	rawOutputText string
+}
+
+func (r *ChatResponse) RawOutputText() string {
+	if r.rawOutputText != "" {
+		return r.rawOutputText
+	}
+	if len(r.Choices) == 0 || r.Choices[0].Message.Content == nil {
+		return ""
+	}
+	return *r.Choices[0].Message.Content
 }
 
 // Content extracts the text content from the first choice, falling back to reasoning content.
@@ -397,14 +402,19 @@ type FunctionDef struct {
 
 // ClientConfig holds configuration for connecting to an LLM service.
 type ClientConfig struct {
-	URL          string            // Full API endpoint URL
-	APIKey       string            // Bearer token / API key
-	Model        string            // Default model override
-	AuthHeader   string            // Auth header name: "x-api-key", "authorization", or empty for protocol default
-	Timeout      time.Duration     // Request timeout
-	ExtraBody    map[string]any    // Vendor-specific fields merged into every request body
-	ExtraHeaders map[string]string // Extra HTTP headers sent with every request
-	RetryCodes   []int             // Additional HTTP status codes that trigger retry
+	URL                   string            // Full API endpoint URL
+	APIKey                string            // Bearer token / API key
+	Model                 string            // Default model override
+	AuthHeader            string            // Auth header name: "x-api-key", "authorization", or empty for protocol default
+	Timeout               time.Duration     // Request timeout
+	ExtraBody             map[string]any    // Vendor-specific fields merged into every request body
+	ExtraHeaders          map[string]string // Extra HTTP headers sent with every request
+	RetryCodes            []int             // Additional HTTP status codes that trigger retry
+	MaxRetries            *int              // SDK retries after the initial attempt
+	RequiresStreaming     bool
+	RejectsSamplingParams bool
+	ChatGPTPlan           bool
+	ChatGPTAccount        string
 	// SessionKey is the fallback prompt-cache affinity key
 	// for requests whose context carries none (see ContextWithSessionKey).
 	//
@@ -434,6 +444,13 @@ type ClientConfig struct {
 	// Empty means the standard AWS credential chain decides.
 	AWSProfile string
 	AWSRegion  string
+}
+
+func (cfg ClientConfig) sdkMaxRetries() int {
+	if cfg.MaxRetries != nil {
+		return *cfg.MaxRetries
+	}
+	return DefaultMaxRetries
 }
 
 // retryCodesMiddleware returns an HTTP middleware that forces the SDK to retry
@@ -480,18 +497,23 @@ func retryCodesMiddleware(codes []int) func(*http.Request, func(*http.Request) (
 // parameters rather than fields on ResolvedEndpoint.
 func NewLLMClient(ep ResolvedEndpoint, collector *RetryCollector, raw *RawHolder) LLMClient {
 	cfg := ClientConfig{
-		URL:            ep.URL,
-		APIKey:         ep.Token,
-		Model:          ep.Model,
-		AuthHeader:     ep.AuthHeader,
-		Timeout:        ep.Timeout,
-		ExtraBody:      ep.ExtraBody,
-		ExtraHeaders:   ep.ExtraHeaders,
-		RetryCodes:     ep.RetryCodes,
-		retryCollector: collector,
-		rawHolder:      raw,
-		AWSProfile:     ep.AWSProfile,
-		AWSRegion:      ep.AWSRegion,
+		URL:                   ep.URL,
+		APIKey:                ep.Token,
+		Model:                 ep.Model,
+		AuthHeader:            ep.AuthHeader,
+		Timeout:               ep.Timeout,
+		ExtraBody:             ep.ExtraBody,
+		ExtraHeaders:          ep.ExtraHeaders,
+		RetryCodes:            ep.RetryCodes,
+		MaxRetries:            ep.MaxRetries,
+		RequiresStreaming:     ep.RequiresStreaming,
+		RejectsSamplingParams: ep.RejectsSamplingParams,
+		ChatGPTPlan:           ep.ChatGPTPlan,
+		ChatGPTAccount:        ep.ChatGPTAccount,
+		retryCollector:        collector,
+		rawHolder:             raw,
+		AWSProfile:            ep.AWSProfile,
+		AWSRegion:             ep.AWSRegion,
 	}
 	switch ep.Protocol {
 	case ProtocolClaudeCLI:
@@ -603,7 +625,7 @@ func NewOpenAIClient(cfg ClientConfig) *OpenAIClient {
 	opts := []openaiopt.RequestOption{
 		openaiopt.WithAPIKey(cfg.APIKey),
 		openaiopt.WithBaseURL(sdkBaseURL),
-		openaiopt.WithMaxRetries(5),
+		openaiopt.WithMaxRetries(cfg.sdkMaxRetries()),
 		openaiopt.WithHeader("User-Agent", userAgent("")),
 		openaiopt.WithRequestTimeout(cfg.Timeout),
 		openaiopt.WithHTTPClient(httpClientWithHeaderTimeout(cfg.Timeout)),
@@ -653,6 +675,7 @@ func (c *OpenAIClient) CompletionsWithCtx(ctx context.Context, req ChatRequest) 
 			finalizeRequest(ctx, c.cfg.retryCollector, errRequestPanicked)
 			panic(r)
 		}
+		err = describeTimeout(ctx, err)
 		finalizeRequest(ctx, c.cfg.retryCollector, err)
 	}()
 
@@ -673,15 +696,18 @@ func (c *OpenAIClient) CompletionsWithCtx(ctx context.Context, req ChatRequest) 
 		opts = append(opts, openaiopt.WithHeader(k, v))
 	}
 	for k, v := range expandSessionKeyInBody(c.cfg.ExtraBody, sessionKey) {
-		// Skip the "stream" key here. The streaming decision below uses a
-		// dedicated boolean check, and when streaming is enabled the SDK's
-		// NewStreaming method sets stream=true on the wire itself. When
-		// streaming is NOT enabled, leaving the key in the body would make
-		// the API answer with text/event-stream and the non-streaming path
-		// fails to decode (see issue #647). "stream_options" is owned by the
-		// streaming branch below for the same reason: providers reject it
-		// unless stream is true.
-		if k == "stream" || k == "stream_options" {
+		// Only boolean true enables the streaming branch below; NewStreaming
+		// sets stream=true itself. Drop non-boolean values so they cannot
+		// request SSE while the non-streaming SDK expects JSON. Forward
+		// explicit false so gateways that default to streaming return JSON.
+		// stream_options belongs to the streaming branch because providers
+		// reject it unless stream is true.
+		if k == "stream" {
+			stream, isBool := v.(bool)
+			if !isBool || stream {
+				continue
+			}
+		} else if k == "stream_options" {
 			continue
 		}
 		opts = append(opts, openaiopt.WithJSONSet(k, v))
@@ -701,9 +727,7 @@ func (c *OpenAIClient) CompletionsWithCtx(ctx context.Context, req ChatRequest) 
 			if object, ok := streamOptions.(map[string]any); ok {
 				if _, has := object["include_usage"]; !has {
 					merged := make(map[string]any, len(object)+1)
-					for key, value := range object {
-						merged[key] = value
-					}
+					maps.Copy(merged, object)
 					merged["include_usage"] = true
 					streamOptions = merged
 				}
@@ -799,9 +823,8 @@ func (c *OpenAIClient) completionsStreamingInner(ctx context.Context, params ope
 				finishedChoices[choice.Index] = true
 			}
 
-			// extra_content rides on the tool-call delta and the accumulator
-			// drops unmodeled fields, so capture it here — before the
-			// reasoning_content lookup returns early (#1357).
+			// The accumulator drops unmodeled fields. Capture extra_content
+			// even on deltas without reasoning_content.
 			for _, toolDelta := range choice.Delta.ToolCalls {
 				ec, ok := toolDelta.JSON.ExtraFields["extra_content"]
 				if !ok {
@@ -903,13 +926,12 @@ func (c *OpenAIClient) buildOpenAIParams(model string, req ChatRequest) openai.C
 						Arguments: tc.Function.Arguments,
 					},
 				}
-				// extra_content: provider metadata required back verbatim (#1357).
 				if len(tc.ExtraContent) > 0 {
 					fn.SetExtraFields(map[string]any{"extra_content": tc.ExtraContent})
 				}
 				asst.ToolCalls = append(asst.ToolCalls, openai.ChatCompletionMessageToolCallUnionParam{OfFunction: fn})
 			}
-			// reasoning_content: gateway extension not modeled by the SDK (#805).
+			// The SDK does not model this gateway extension.
 			if reasoning, ok := msg.Native.Payload.(ReasoningPayload); ok && reasoning != "" {
 				asst.SetExtraFields(map[string]any{"reasoning_content": string(reasoning)})
 			}
@@ -924,12 +946,12 @@ func (c *OpenAIClient) buildOpenAIParams(model string, req ChatRequest) openai.C
 		tools = append(tools, openai.ChatCompletionFunctionTool(shared.FunctionDefinitionParam{
 			Name:        t.Function.Name,
 			Description: openai.String(t.Function.Description),
-			Parameters:  shared.FunctionParameters(t.Function.Parameters),
+			Parameters:  t.Function.Parameters,
 		}))
 	}
 
 	params := openai.ChatCompletionNewParams{
-		Model:    shared.ChatModel(model),
+		Model:    model,
 		Messages: messages,
 	}
 
@@ -954,11 +976,24 @@ func (c *OpenAIClient) buildOpenAIParams(model string, req ChatRequest) openai.C
 // maxErrorBodyBytes bounds the provider payload quoted in an error message.
 const maxErrorBodyBytes = 64 << 10
 
-// withProviderErrorBody appends the provider's response body to an API error the
-// SDK left without one. It extracts the payload with the gjson path "error",
-// which misses when a provider array-wraps its error document (#1042). The
-// response body is restored so later consumers still see it whole; only the
-// diagnostic text is bounded.
+func ProviderHTTPStatus(err error) int {
+	var openAI *openai.Error
+	if errors.As(err, &openAI) {
+		return openAI.StatusCode
+	}
+	var anthropicErr *anthropic.Error
+	if errors.As(err, &anthropicErr) {
+		return anthropicErr.StatusCode
+	}
+	var httpErr interface{ HTTPStatusCode() int }
+	if errors.As(err, &httpErr) {
+		return httpErr.HTTPStatusCode()
+	}
+	return 0
+}
+
+// The SDK's "error" lookup misses array-wrapped responses. Bound only the
+// diagnostic text so later consumers can still read the entire body.
 func withProviderErrorBody(err error) error {
 	// Enriching restores the body it reads, so without this a second pass would
 	// find it readable and append the payload again.
@@ -1175,13 +1210,9 @@ func NewAnthropicClient(cfg ClientConfig) *AnthropicClient {
 
 	opts := []option.RequestOption{
 		option.WithBaseURL(sdkBaseURL),
-		option.WithMaxRetries(5),
+		option.WithMaxRetries(cfg.sdkMaxRetries()),
 		option.WithHeader("User-Agent", userAgent("claude")),
 		option.WithRequestTimeout(cfg.Timeout),
-		// anthropic-sdk-go's default client hardcodes the same 10-minute
-		// ResponseHeaderTimeout as openai-go, applied because this path does not
-		// pass WithoutEnvironmentDefaults, so a long timeout_sec is capped at 10
-		// minutes on a slow endpoint without this (#1161).
 		option.WithHTTPClient(httpClientWithHeaderTimeout(cfg.Timeout)),
 	}
 
@@ -1240,7 +1271,7 @@ func NewAnthropicBedrockClient(cfg ClientConfig) *AnthropicClient {
 	// would be overwritten rather than honoured. A custom endpoint (a VPC
 	// endpoint, say) would need to be threaded through the AWS config instead.
 	opts := []option.RequestOption{
-		option.WithMaxRetries(5),
+		option.WithMaxRetries(cfg.sdkMaxRetries()),
 		option.WithHeader("User-Agent", userAgent("claude")),
 		option.WithRequestTimeout(cfg.Timeout),
 		// No httpClientWithHeaderTimeout here (unlike NewAnthropicClient): bedrock.WithConfig
@@ -1459,6 +1490,7 @@ func (c *AnthropicClient) CompletionsWithCtx(ctx context.Context, req ChatReques
 			finalizeRequest(ctx, c.cfg.retryCollector, errRequestPanicked)
 			panic(r)
 		}
+		err = describeTimeout(ctx, err)
 		finalizeRequest(ctx, c.cfg.retryCollector, err)
 	}()
 
@@ -1486,12 +1518,14 @@ func (c *AnthropicClient) CompletionsWithCtx(ctx context.Context, req ChatReques
 		opts = append(opts, option.WithHeader(k, v))
 	}
 	for k, v := range expandSessionKeyInBody(c.cfg.ExtraBody, sessionKey) {
-		// This client is non-streaming: it calls Messages.New, which expects a
-		// single JSON body. If a provider config sets extra_body.stream=true,
-		// forwarding it here makes the API answer with SSE and every call fails
-		// to decode. Drop the key rather than forward it.
+		// Messages.New expects a single JSON body, not SSE. Drop true and
+		// non-boolean stream values to preserve that contract, but forward
+		// explicit false so gateways that default to streaming return JSON.
 		if k == "stream" {
-			continue
+			stream, isBool := v.(bool)
+			if !isBool || stream {
+				continue
+			}
 		}
 		// Drop thinking when it conflicts with this request's constraints:
 		// forced tool_choice or budget_tokens >= max_tokens.
@@ -1570,8 +1604,7 @@ func (c *AnthropicClient) buildAnthropicParams(model string, req ChatRequest) (a
 						return anthropic.MessageNewParams{}, fmt.Errorf("invalid tool call arguments for %s: %w", tc.Function.Name, err)
 					}
 					if argsMap == nil {
-						// null arguments → empty map; Anthropic API rejects
-						// null input (#382). Same guard as llmloop.parseToolArgs.
+						// Anthropic requires an object even when a gateway sends null.
 						argsMap = map[string]any{}
 					}
 				}
@@ -1622,7 +1655,7 @@ func (c *AnthropicClient) buildAnthropicParams(model string, req ChatRequest) (a
 	}
 
 	params := anthropic.MessageNewParams{
-		Model:     anthropic.Model(model),
+		Model:     model,
 		MaxTokens: maxTokens,
 		Messages:  messages,
 	}
@@ -1769,7 +1802,7 @@ func (c *AnthropicClient) mapAnthropicResponse(sdkResp *anthropic.Message) *Chat
 
 	return &ChatResponse{
 		ID:    sdkResp.ID,
-		Model: string(sdkResp.Model),
+		Model: sdkResp.Model,
 		Choices: []Choice{{
 			Message: ResponseMessage{
 				Role:             "assistant",
